@@ -9,7 +9,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/goloop/log/v2/level"
@@ -52,54 +54,97 @@ var pcPool = sync.Pool{New: func() any {
 	return &pcs
 }}
 
-// The captureFrame returns the first stack frame outside this package — the
-// code that called into the logger — skipping skip additional frames for
+// A pcFrame is one function a program counter stands for. A counter stands
+// for more than one when calls were inlined at that point.
+type pcFrame struct {
+	inLog   bool        // the function belongs to this package
+	runtime bool        // the function is runtime.Callers
+	frame   *stackFrame // shared and read-only
+}
+
+// The pcFrames remembers what each program counter stands for. Resolving a
+// counter is the costly part of finding the call site, and a program has a
+// fixed set of places that log, so each is resolved once.
+var (
+	pcFrames     sync.Map // uintptr -> []pcFrame
+	pcFramesSize atomic.Int32
+)
+
+// The maxPCFrames bounds pcFrames. Counters past it are resolved on every
+// call, as all of them were before.
+const maxPCFrames = 4096
+
+// The resolvePC returns the functions pc stands for, innermost first.
+func resolvePC(pc uintptr) []pcFrame {
+	if v, ok := pcFrames.Load(pc); ok {
+		return v.([]pcFrame)
+	}
+
+	var list []pcFrame
+	frames := runtime.CallersFrames([]uintptr{pc})
+	for {
+		f, more := frames.Next()
+		if f.Function != "" || f.PC != 0 {
+			list = append(list, pcFrame{
+				inLog:   inLogPackage(f.Function),
+				runtime: f.Function == "runtime.Callers",
+				frame:   frameOf(f),
+			})
+		}
+		if !more {
+			break
+		}
+	}
+
+	if pcFramesSize.Load() < maxPCFrames {
+		if _, loaded := pcFrames.LoadOrStore(pc, list); !loaded {
+			pcFramesSize.Add(1)
+		}
+	}
+
+	return list
+}
+
+// The captureFrame returns the first stack frame outside this package - the
+// code that called into the logger - skipping skip additional frames for
 // user wrapper layers. The boolean result is false when no such frame can be
 // found. Unlike a fixed skip count it is immune to changes in the depth of
 // the logger's internal call chain.
+//
+// The returned frame is shared: it must not be changed.
 func captureFrame(skip int) (*stackFrame, bool) {
 	pcsp := pcPool.Get().(*[]uintptr)
 	defer pcPool.Put(pcsp)
 	pcs := *pcsp
 
-	n := runtime.Callers(2, pcs) // skip runtime.Callers and captureFrame
-	if n == 0 {
-		return &stackFrame{}, false
-	}
+	// Nothing is skipped here: every counter is then a plain one that can
+	// be resolved by itself. runtime.Callers and this function are stepped
+	// over below like the rest of the logger's own frames.
+	n := runtime.Callers(0, pcs)
 
-	frames := runtime.CallersFrames(pcs[:n])
 	insideLog := true
-	for {
-		frame, more := frames.Next()
-		if frame.Function == "" && frame.PC == 0 {
-			break
-		}
-
-		// Skip the logger's own frames (echo, emit, the level methods and
-		// the package-level wrappers) until the first caller frame.
-		if insideLog {
-			if inLogPackage(frame.Function) {
-				if !more {
-					break
+	for _, pc := range pcs[:n] {
+		for _, f := range resolvePC(pc) {
+			// Skip the logger's own frames (echo, emit, the level methods
+			// and the package-level wrappers) until the first caller frame.
+			if insideLog {
+				if f.inLog || f.runtime {
+					continue
 				}
+				insideLog = false
+			}
+
+			// Then skip the requested number of user wrapper frames.
+			if skip > 0 {
+				skip--
 				continue
 			}
-			insideLog = false
-		}
 
-		// Then skip the requested number of user wrapper frames.
-		if skip > 0 {
-			skip--
-			if !more {
-				break
-			}
-			continue
+			return f.frame, true
 		}
-
-		return frameOf(frame), true
 	}
 
-	return &stackFrame{}, false
+	return emptyFrame, false
 }
 
 // The inLogPackage reports whether fn is a function declared in this package
@@ -128,22 +173,19 @@ func frameOf(f runtime.Frame) *stackFrame {
 	return sf
 }
 
-// The frameFromPC builds a stackFrame from a single program counter. The
-// boolean result is false when pc does not map to a known function, in
-// which case the returned frame is empty.
+// The frameFromPC builds a stackFrame from a single program counter, as a
+// log/slog record carries it. The boolean result is false when pc does not
+// map to a known function, in which case the returned frame is empty.
+//
+// A counter that stands for inlined calls is the innermost of them, which is
+// the function that made the call.
 func frameFromPC(pc uintptr) (*stackFrame, bool) {
-	fn := runtime.FuncForPC(pc)
-	if fn == nil {
-		return &stackFrame{}, false
+	list := resolvePC(pc)
+	if len(list) == 0 || list[0].frame.FuncName == "" && list[0].frame.FilePath == "" {
+		return emptyFrame, false
 	}
 
-	sf := &stackFrame{FuncName: fn.Name(), FuncAddress: fn.Entry()}
-	sf.FilePath, sf.FileLine = fn.FileLine(pc)
-	if i := strings.LastIndexByte(sf.FuncName, '.'); i >= 0 {
-		sf.FuncName = sf.FuncName[i+1:]
-	}
-
-	return sf, true
+	return list[0].frame, true
 }
 
 // The cutFilePath keeps the last n sections of the path. It walks the
@@ -190,7 +232,7 @@ func appendText(
 
 	// Timestamp.
 	if !t.IsZero() {
-		buf.WriteString(t.Format(o.TimestampFormat))
+		buf.Write(t.AppendFormat(buf.AvailableBuffer(), o.TimestampFormat))
 		buf.WriteString(o.Space)
 	}
 
@@ -264,7 +306,7 @@ func appendText(
 	// Structured fields (from the slog bridge) as space-separated key=value.
 	for i := range fields {
 		buf.WriteByte(' ')
-		buf.WriteString(fields[i].key)
+		writeTextString(buf, fields[i].key)
 		buf.WriteByte('=')
 		writeValue(buf, fields[i].val)
 	}
@@ -278,12 +320,51 @@ func appendText(
 func writeValue(buf *bytes.Buffer, v any) {
 	switch x := v.(type) {
 	case string:
-		buf.WriteString(x)
+		writeTextString(buf, x)
 	case nil:
 		buf.WriteString("<nil>")
+	case bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32,
+		uint64, uintptr, float32, float64, time.Duration:
+		fmt.Fprint(buf, x) // never needs quoting
 	default:
-		fmt.Fprint(buf, x)
+		writeTextString(buf, fmt.Sprint(x))
 	}
+}
+
+// The writeTextString writes a key or a value of a key=value field. It is
+// written as it is unless that would make the pair ambiguous or break the
+// line: an empty string, and one with a space, an equals sign, a quote or a
+// character that is not printable, is written quoted, as strconv.Quote does.
+func writeTextString(buf *bytes.Buffer, s string) {
+	if needsQuoting(s) {
+		buf.Write(strconv.AppendQuote(buf.AvailableBuffer(), s))
+		return
+	}
+	buf.WriteString(s)
+}
+
+// The needsQuoting reports whether s cannot stand unquoted in a key=value
+// field.
+func needsQuoting(s string) bool {
+	if s == "" {
+		return true
+	}
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if c <= ' ' || c == '=' || c == '"' || c == 0x7f {
+				return true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 || unicode.IsSpace(r) || !unicode.IsPrint(r) {
+			return true
+		}
+		i += size
+	}
+	return false
 }
 
 // The writeHex writes v as a "0x"-prefixed lowercase hexadecimal number,
@@ -446,6 +527,18 @@ func writeJSONValue(buf *bytes.Buffer, v any) {
 		} else {
 			buf.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
 		}
+	case error:
+		// An error is its message, unless it says how to marshal itself.
+		// Left to encoding/json, most errors come out as an empty object.
+		if _, ok := x.(json.Marshaler); !ok {
+			writeJSONString(buf, safeError(x))
+			return
+		}
+		if vb, err := json.Marshal(v); err == nil {
+			buf.Write(vb)
+		} else {
+			writeJSONString(buf, safeError(x))
+		}
 	default:
 		if vb, err := json.Marshal(v); err == nil {
 			buf.Write(vb)
@@ -453,6 +546,17 @@ func writeJSONValue(buf *bytes.Buffer, v any) {
 			buf.WriteString("null")
 		}
 	}
+}
+
+// The safeError returns the message of err. A nil pointer held in the error
+// makes most Error methods panic; that is reported as a nil error.
+func safeError(err error) (msg string) {
+	defer func() {
+		if recover() != nil {
+			msg = "<nil>"
+		}
+	}()
+	return err.Error()
 }
 
 // The writeJSONString writes s as a quoted, escaped JSON string into buf. The

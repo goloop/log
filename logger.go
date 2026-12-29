@@ -37,6 +37,9 @@ const (
 	// The fatalStatusCode is the default status code for the fatal level.
 	fatalStatusCode = 1
 
+	// The maxPooledBuffer is the largest record buffer kept for reuse.
+	maxPooledBuffer = 64 << 10
+
 	// The outWithPrefix is default values for the output prefix parameters.
 	outWithPrefix = trit.True
 
@@ -269,6 +272,12 @@ type Logger struct {
 	// at once, for example, to the console and to the log file.
 	outputs map[string]*Output
 
+	// The order holds the same outputs as a list, in the order they were
+	// set. A record is written by walking it, which is cheaper than walking
+	// the map and gives the outputs a fixed order. Like the map, it is
+	// replaced and never changed in place.
+	order []*Output
+
 	// The errorHandler, if set, is called when writing a log message to an
 	// output fails. When nil the logger is best-effort (errors are ignored).
 	errorHandler func(o Output, n int, err error)
@@ -289,8 +298,8 @@ func (logger *Logger) Copy() *Logger {
 	defer logger.mu.RUnlock()
 
 	// Get outputs.
-	outputs := make([]Output, 0, len(logger.outputs))
-	for _, o := range logger.outputs {
+	outputs := make([]Output, 0, len(logger.order))
+	for _, o := range logger.order {
 		outputs = append(outputs, *o)
 	}
 
@@ -337,7 +346,7 @@ func (logger *Logger) SetErrorHandler(handler func(o Output, n int, err error)) 
 // level masks. Callers must hold the write lock.
 func (logger *Logger) recomputeLevelMask() {
 	var mask level.Level
-	for _, o := range logger.outputs {
+	for _, o := range logger.order {
 		if o.Enabled.IsTrue() {
 			mask |= o.Levels
 		}
@@ -458,6 +467,7 @@ func (logger *Logger) SetOutputs(outputs ...Output) error {
 	// If the data is not correct, we cannot change the data already
 	// set previously.
 	result := make(map[string]*Output, len(outputs))
+	order := make([]*Output, 0, len(outputs))
 	for i := range outputs {
 		o := &outputs[i]
 
@@ -516,9 +526,11 @@ func (logger *Logger) SetOutputs(outputs ...Output) error {
 		}
 
 		result[o.Name] = o
+		order = append(order, o)
 	}
 
 	logger.outputs = result
+	logger.order = order
 	logger.recomputeLevelMask()
 	return nil
 }
@@ -586,7 +598,13 @@ func (logger *Logger) EditOutputs(outputs ...Output) error {
 		next[in.Name] = &edited
 	}
 
+	order := make([]*Output, len(logger.order))
+	for i, o := range logger.order {
+		order[i] = next[o.Name]
+	}
+
 	logger.outputs = next
+	logger.order = order
 	logger.recomputeLevelMask()
 	return nil
 }
@@ -616,7 +634,15 @@ func (logger *Logger) DeleteOutputs(names ...string) {
 		delete(next, name)
 	}
 
+	order := make([]*Output, 0, len(next))
+	for _, o := range logger.order {
+		if _, ok := next[o.Name]; ok {
+			order = append(order, o)
+		}
+	}
+
 	logger.outputs = next
+	logger.order = order
 	logger.recomputeLevelMask()
 }
 
@@ -649,8 +675,8 @@ func (logger *Logger) Outputs(names ...string) []Output {
 	}
 
 	// If the list of names is empty, then we return all outputs.
-	result := make([]Output, 0, len(logger.outputs))
-	for _, o := range logger.outputs {
+	result := make([]Output, 0, len(logger.order))
+	for _, o := range logger.order {
 		result = append(result, *o)
 	}
 
@@ -687,7 +713,7 @@ func (logger *Logger) echo(w io.Writer, l level.Level, kind emitKind, body strin
 }
 
 // The emit is the core of echo. When frame is non-nil it is used as the
-// stack frame instead of capturing one — the slog bridge passes the real
+// stack frame instead of capturing one - the slog bridge passes the real
 // call site carried in the record's program counter.
 func (logger *Logger) emit(
 	w io.Writer,
@@ -699,20 +725,20 @@ func (logger *Logger) emit(
 	recordTime *time.Time,
 ) {
 	// Fast path: when logging only to the configured outputs (w == nil), skip
-	// the whole call — no lock, no snapshot — if no enabled output is
+	// the whole call - no lock, no snapshot - if no enabled output is
 	// interested in this level. levelMask is a lock-free cached union.
 	if w == nil && level.Level(logger.levelMask.Load())&l != l {
 		return
 	}
 
-	// Snapshot the immutable outputs map and config under the read lock,
+	// Snapshot the immutable outputs list and config under the read lock,
 	// then release it and write outside the lock: a slow or re-entrant
-	// writer must not block configuration or hold the lock. The map and its
+	// writer must not block configuration or hold the lock. The list and its
 	// entries are never mutated after publication (SetOutputs, EditOutputs
 	// and DeleteOutputs replace them copy-on-write), so reading them without
 	// the lock is safe.
 	logger.mu.RLock()
-	outputs := logger.outputs
+	outputs := logger.order
 	prefix := logger.prefix
 	skip := logger.skipStackFrames
 	handler := logger.errorHandler
@@ -725,7 +751,7 @@ func (logger *Logger) emit(
 		a := Default
 		a.Writer = w
 		a.isSystem = true
-		a.writeMu = &sync.Mutex{}
+		a.writeMu = nil // nothing else writes through this output
 		adhoc = &a
 	}
 
@@ -815,7 +841,11 @@ func writeOutput(
 	} else {
 		n, err = o.Writer.Write(buf.Bytes())
 	}
-	bufPool.Put(buf)
+	// A buffer grown by one huge record is let go, so that it does not stay
+	// in the pool for good.
+	if buf.Cap() <= maxPooledBuffer {
+		bufPool.Put(buf)
+	}
 
 	if err != nil && handler != nil {
 		handler(*o, n, err)
@@ -833,13 +863,20 @@ func (logger *Logger) Enabled(l level.Level) bool {
 	logger.mu.RLock()
 	defer logger.mu.RUnlock()
 
-	for _, o := range logger.outputs {
+	for _, o := range logger.order {
 		if o.Levels&l == l && o.Enabled.IsTrue() {
 			return true
 		}
 	}
 
 	return false
+}
+
+// The off reports whether no output takes level l, so that a message of
+// that level can be dropped before it is formatted. It reads the cached
+// mask and takes no lock.
+func (logger *Logger) off(l level.Level) bool {
+	return level.Level(logger.levelMask.Load())&l != l
 }
 
 // Fpanic creates message with Panic level, using the default formats
@@ -964,12 +1001,20 @@ func (logger *Logger) Ferrorln(w io.Writer, a ...any) {
 // for its operands and writes to log.Writer. Spaces are added between
 // operands when neither is a string.
 func (logger *Logger) Error(a ...any) {
+	if logger.off(level.Error) {
+		return
+	}
+
 	logger.echo(nil, level.Error, kindPrint, fmt.Sprint(a...))
 }
 
 // Errorf creates message with Error level, according to a format specifier
 // and writes to log.Writer.
 func (logger *Logger) Errorf(f string, a ...any) {
+	if logger.off(level.Error) {
+		return
+	}
+
 	logger.echo(nil, level.Error, kindPrintf, fmt.Sprintf(f, a...))
 }
 
@@ -977,6 +1022,10 @@ func (logger *Logger) Errorf(f string, a ...any) {
 // for its operands and writes to log.Writer. Spaces are always added
 // between operands and a newline is appended.
 func (logger *Logger) Errorln(a ...any) {
+	if logger.off(level.Error) {
+		return
+	}
+
 	logger.echo(nil, level.Error, kindPrintln, fmt.Sprintln(a...))
 }
 
@@ -1004,12 +1053,20 @@ func (logger *Logger) Fwarnln(w io.Writer, a ...any) {
 // for its operands and writes to log.Writer. Spaces are added between
 // operands when neither is a string.
 func (logger *Logger) Warn(a ...any) {
+	if logger.off(level.Warn) {
+		return
+	}
+
 	logger.echo(nil, level.Warn, kindPrint, fmt.Sprint(a...))
 }
 
 // Warnf creates message with Warn level, according to a format specifier
 // and writes to log.Writer.
 func (logger *Logger) Warnf(format string, a ...any) {
+	if logger.off(level.Warn) {
+		return
+	}
+
 	logger.echo(nil, level.Warn, kindPrintf, fmt.Sprintf(format, a...))
 }
 
@@ -1017,6 +1074,10 @@ func (logger *Logger) Warnf(format string, a ...any) {
 // for its operands and writes to log.Writer. Spaces are always added
 // between operands and a newline is appended.
 func (logger *Logger) Warnln(a ...any) {
+	if logger.off(level.Warn) {
+		return
+	}
+
 	logger.echo(nil, level.Warn, kindPrintln, fmt.Sprintln(a...))
 }
 
@@ -1044,12 +1105,20 @@ func (logger *Logger) Finfoln(w io.Writer, a ...any) {
 // for its operands and writes to log.Writer. Spaces are added between
 // operands when neither is a string.
 func (logger *Logger) Info(a ...any) {
+	if logger.off(level.Info) {
+		return
+	}
+
 	logger.echo(nil, level.Info, kindPrint, fmt.Sprint(a...))
 }
 
 // Infof creates message with Info level, according to a format specifier
 // and writes to log.Writer.
 func (logger *Logger) Infof(format string, a ...any) {
+	if logger.off(level.Info) {
+		return
+	}
+
 	logger.echo(nil, level.Info, kindPrintf, fmt.Sprintf(format, a...))
 }
 
@@ -1057,6 +1126,10 @@ func (logger *Logger) Infof(format string, a ...any) {
 // for its operands and writes to log.Writer. Spaces are always added
 // between operands and a newline is appended.
 func (logger *Logger) Infoln(a ...any) {
+	if logger.off(level.Info) {
+		return
+	}
+
 	logger.echo(nil, level.Info, kindPrintln, fmt.Sprintln(a...))
 }
 
@@ -1084,6 +1157,10 @@ func (logger *Logger) Fdebugln(w io.Writer, a ...any) {
 // for its operands and writes to log.Writer. Spaces are added between
 // operands when neither is a string.
 func (logger *Logger) Debug(a ...any) {
+	if logger.off(level.Debug) {
+		return
+	}
+
 	logger.echo(nil, level.Debug, kindPrint, fmt.Sprint(a...))
 }
 
@@ -1091,6 +1168,10 @@ func (logger *Logger) Debug(a ...any) {
 // and writes to log.Writer. It returns the number of bytes written and any
 // write error encountered.
 func (logger *Logger) Debugf(format string, a ...any) {
+	if logger.off(level.Debug) {
+		return
+	}
+
 	logger.echo(nil, level.Debug, kindPrintf, fmt.Sprintf(format, a...))
 }
 
@@ -1098,6 +1179,10 @@ func (logger *Logger) Debugf(format string, a ...any) {
 // for its operands and writes to log.Writer. Spaces are always added
 // between operands and a newline is appended.
 func (logger *Logger) Debugln(a ...any) {
+	if logger.off(level.Debug) {
+		return
+	}
+
 	logger.echo(nil, level.Debug, kindPrintln, fmt.Sprintln(a...))
 }
 
@@ -1125,12 +1210,20 @@ func (logger *Logger) Ftraceln(w io.Writer, a ...any) {
 // for its operands and writes to log.Writer. Spaces are added between
 // operands when neither is a string.
 func (logger *Logger) Trace(a ...any) {
+	if logger.off(level.Trace) {
+		return
+	}
+
 	logger.echo(nil, level.Trace, kindPrint, fmt.Sprint(a...))
 }
 
 // Tracef creates message with Trace level, according to a format specifier
 // and writes to log.Writer.
 func (logger *Logger) Tracef(format string, a ...any) {
+	if logger.off(level.Trace) {
+		return
+	}
+
 	logger.echo(nil, level.Trace, kindPrintf, fmt.Sprintf(format, a...))
 }
 
@@ -1138,5 +1231,9 @@ func (logger *Logger) Tracef(format string, a ...any) {
 // for its operands and writes to log.Writer. Spaces are always added
 // between operands and a newline is appended.
 func (logger *Logger) Traceln(a ...any) {
+	if logger.off(level.Trace) {
+		return
+	}
+
 	logger.echo(nil, level.Trace, kindPrintln, fmt.Sprintln(a...))
 }

@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] - 2026-12-29
+
+Write error fields as their message in JSON logs and quote text fields that hold spaces or line breaks.
+
+Keep outputs in the order they were set.
+
+Skip formatting for levels no output takes and find the call site faster.
+
 ## [2.3.4] - 2026-11-26
 
 Preserve the timestamp of slog records.
@@ -91,7 +99,7 @@ First major release. The import path is now `github.com/goloop/log/v2`.
 - Update imports to `github.com/goloop/log/v2` (and `.../v2/level`,
   `.../v2/layout`). The package name stays `log`.
 - Requires Go 1.24 or newer.
-- `Panicln` no longer returns `(int, error)` — drop any use of its result.
+- `Panicln` no longer returns `(int, error)` - drop any use of its result.
 - `Fxxx(w, ...)` now writes to the configured outputs **and** additionally to
   `w`. Previously it also leaked an extra output into the logger and raced
   under concurrency; if you depended on that behaviour, revisit the call.
@@ -147,7 +155,7 @@ First major release. The import path is now `github.com/goloop/log/v2`.
 - Inconsistent timestamps between outputs within a single logging call.
 - Possible panic in stack-frame capture for an oversized skip;
   `SetSkipStackFrames` no longer relies on `recover`.
-- A JSON marshalling error no longer silently drops the message — it falls
+- A JSON marshalling error no longer silently drops the message - it falls
   back to a plain text line.
 - File/function/line layouts reported the logger's own method (or runtime
   internals through the package-level functions) instead of the caller's

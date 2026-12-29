@@ -1,4 +1,4 @@
-# log — reference
+# log - reference
 
 The full reference for the `log` package: the mental model, outputs and their
 configuration, levels and layouts, every logging method, the `slog` bridge and
@@ -26,15 +26,15 @@ Ukrainian version: **[DOC.UK.md](DOC.UK.md)**.
 ## Mental model
 
 `log` is a leveled, multi-output logger. A single log call fans out to every
-configured **output**; each output decides — independently — which levels it
+configured **output**; each output decides - independently - which levels it
 accepts, whether it renders text or JSON, whether it uses colour, and how the
 message prefix is laid out.
 
 Two ideas shape the API:
 
 1. **One message, many outputs.** You do not create a separate logger per
-   destination. You attach several `Output` values to one logger — say a
-   coloured console for `Info+` and a JSON file for `Error+` — and every call is
+   destination. You attach several `Output` values to one logger - say a
+   coloured console for `Info+` and a JSON file for `Error+` - and every call is
    routed to the ones that want it.
 2. **Work is skipped when nobody needs it.** Level filtering happens at the
    source, and stack-frame capture and formatting are done only when at least
@@ -99,7 +99,7 @@ logger.Infof("User %s logged in", user)
 logger.Errorln("Failed to connect to database")
 ```
 
-There is also an `F`-prefixed family (`Finfo`, `Ferrorf`, …) — see
+There is also an `F`-prefixed family (`Finfo`, `Ferrorf`, …) - see
 [Ad-hoc writers](#ad-hoc-writers).
 
 ## Levels
@@ -125,7 +125,7 @@ Combine them with `|` to say which levels an output accepts:
 Levels: level.Info | level.Warn | level.Error
 ```
 
-`Enabled(l)` reports whether any output would accept level `l` — use it to guard
+`Enabled(l)` reports whether any output would accept level `l` - use it to guard
 expensive arguments (see [Conditional logging](#conditional-logging-and-error-handling)).
 
 ## Outputs
@@ -234,10 +234,13 @@ func (logger *Logger) Outputs(names ...string) []Output
 ```
 
 `SetOutputs` replaces the whole set. `EditOutputs` changes named outputs in
-place — only the fields you set are applied (a `trit` field left at `0` is
+place - only the fields you set are applied (a `trit` field left at `0` is
 untouched), so you can flip colour or levels without redefining the writer.
 `DeleteOutputs` removes outputs by name; `Outputs` returns all of them, or just
 the named ones.
+
+Outputs keep the order they were set in: a record is written to them in that
+order, and `Outputs` lists them in it. Editing an output keeps its place.
 
 ```go
 logger.EditOutputs(log.Output{Name: "console", Levels: level.Error | level.Fatal})
@@ -278,8 +281,14 @@ slogger = slog.New(logger.Handler())
 ```
 
 slog levels map onto the logger levels (Debug, Info, Warn, Error). Record
-attributes — including those added via `With`/`WithGroup` — become typed JSON
+attributes - including those added via `With`/`WithGroup` - become typed JSON
 fields in JSON outputs and `key=value` pairs in text outputs.
+
+In a text output a key or a value is quoted, as `strconv.Quote` does, when it
+is empty or holds a space, an equals sign, a quote or a character that is not
+printable, so a record stays one line and its pairs stay apart:
+`err="no route to host"`. In a JSON output an `error` is written as its
+message, unless it implements `json.Marshaler`.
 
 ## Conditional logging and error handling
 
@@ -298,7 +307,7 @@ if logger.Enabled(level.Debug) {
 ```
 
 Writes are best-effort by default and write errors are ignored. Register a
-handler to observe them — for example to alert on a failing file or network
+handler to observe them - for example to alert on a failing file or network
 output:
 
 ```go
@@ -357,7 +366,7 @@ formatting and stack capture for those levels are skipped entirely; combine with
 **Per-request capture.** Use the `F`-family to tee a message into a
 request-scoped buffer while normal logging continues.
 
-**Toggle without redefining.** `EditOutputs` applies only the fields you set —
+**Toggle without redefining.** `EditOutputs` applies only the fields you set -
 flip `WithColor`, change `Levels`, or disable via `Enabled: -1` without
 respecifying the writer.
 

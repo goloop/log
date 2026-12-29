@@ -13,16 +13,16 @@ when at least one output requires them, so silent levels stay cheap.
 
 ## Features
 
-- **Seven levels** — `Panic`, `Fatal`, `Error`, `Warn`, `Info`, `Debug`,
+- **Seven levels** - `Panic`, `Fatal`, `Error`, `Warn`, `Info`, `Debug`,
   `Trace`, each with plain / `…f` / `…ln` forms.
-- **Multiple outputs** — console, files and custom writers at once, each with
+- **Multiple outputs** - console, files and custom writers at once, each with
   per-output level filtering, text or JSON, ANSI colour and a configurable
   prefix layout.
-- **Thread-safe** — mutex-protected, with buffer pooling on the hot path.
-- **`slog` bridge** — back the standard `log/slog` with `NewSlog` or
+- **Thread-safe** - mutex-protected, with buffer pooling on the hot path.
+- **`slog` bridge** - back the standard `log/slog` with `NewSlog` or
   `logger.Handler()`.
-- **Ad-hoc writers** — the `F`-family also tees a message to a one-off writer.
-- **Observability** — `Enabled` guards expensive work; `SetErrorHandler`
+- **Ad-hoc writers** - the `F`-family also tees a message to a one-off writer.
+- **Observability** - `Enabled` guards expensive work; `SetErrorHandler`
   surfaces failing outputs.
 
 ## Installation
