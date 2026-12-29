@@ -463,6 +463,10 @@ func (logger *Logger) SetOutputs(outputs ...Output) error {
 		return fmt.Errorf("the outputs list is empty")
 	}
 
+	// The logger keeps its own copy: the caller may reuse the slice it
+	// passed, and a name changed there must not reach the stored outputs.
+	outputs = append([]Output(nil), outputs...)
+
 	// Check the correctness of the data and create a temporary map.
 	// If the data is not correct, we cannot change the data already
 	// set previously.

@@ -370,3 +370,41 @@ func TestHugeRecord(t *testing.T) {
 		t.Errorf("after a huge record: %q", buf.String())
 	}
 }
+
+// The slice passed to SetOutputs stays the caller's: changing it afterwards
+// does not reach the logger.
+func TestSetOutputsCopiesItsArguments(t *testing.T) {
+	var first, second, edited, stray bytes.Buffer
+	out := []log.Output{
+		{Name: "file", Writer: &first, Layouts: layout.None},
+		{Name: "extra", Writer: &second, Layouts: layout.None},
+	}
+	lg := log.New()
+	if err := lg.SetOutputs(out...); err != nil {
+		t.Fatal(err)
+	}
+	out[0].Name = "backup"
+	out[1].Writer = &stray
+
+	if err := lg.EditOutputs(log.Output{Name: "file", Writer: &edited}); err != nil {
+		t.Fatal(err)
+	}
+	lg.Info("ok")
+	if !strings.Contains(edited.String(), "ok") || !strings.Contains(second.String(), "ok") {
+		t.Fatalf("edited %q, second %q", edited.String(), second.String())
+	}
+	if first.Len() != 0 || stray.Len() != 0 {
+		t.Fatalf("first %q, stray %q", first.String(), stray.String())
+	}
+	var names []string
+	for _, o := range lg.Outputs() {
+		names = append(names, o.Name)
+	}
+	if got := strings.Join(names, ","); got != "file,extra" {
+		t.Fatalf("outputs %q", got)
+	}
+	lg.DeleteOutputs("file")
+	if left := lg.Outputs(); len(left) != 1 || left[0].Name != "extra" {
+		t.Fatalf("left %v", left)
+	}
+}
